@@ -1,0 +1,7 @@
+/target/
+/installer/sfx/target/
+/installer/sfx/payload/
+/installer/sfx/Cargo.lock
+/installer/output/
+/installer/staging/
+*.rs.bk
