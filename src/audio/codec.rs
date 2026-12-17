@@ -228,15 +228,32 @@ fn adpcm_decode_nibble(nibble: u8, predictor: &mut i32, step_index: &mut usize) 
     *predictor as i16
 }
 
+fn initial_step_index(samples: &[f32; FRAME_SAMPLES]) -> usize {
+    let mut max_delta = 0i32;
+    let window = samples.len().min(16);
+    for i in 1..window {
+        let d = (float_to_i16(samples[i]) as i32 - float_to_i16(samples[i - 1]) as i32).abs();
+        if d > max_delta {
+            max_delta = d;
+        }
+    }
+    let target = (max_delta / 2).max(16);
+    IMA_STEP_TABLE
+        .iter()
+        .position(|&s| s >= target)
+        .unwrap_or(16)
+        .clamp(2, 40)
+}
+
 fn encode_ima_adpcm(samples: &[f32; FRAME_SAMPLES]) -> Bytes {
     const HEADER_LEN: usize = 4;
     let payload_len = HEADER_LEN + FRAME_SAMPLES / 2;
     let mut out = Vec::with_capacity(payload_len);
 
-    // Seed initial predictor from first sample and start step index conservatively.
+    // Seed initial predictor and step index from the onset slope of the frame.
     let first = float_to_i16(samples[0]);
     let mut predictor = first as i32;
-    let mut step_index = 16usize;
+    let mut step_index = initial_step_index(samples);
 
     out.extend_from_slice(&(predictor as i16).to_le_bytes());
     out.push(step_index as u8);

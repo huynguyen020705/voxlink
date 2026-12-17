@@ -7,6 +7,7 @@ pub mod mixer;
 pub mod resampler;
 pub mod vad;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use tokio::sync::mpsc;
 
-use crate::audio::codec::VoiceEncoder;
+use crate::audio::codec::{VoiceDecoder, VoiceEncoder};
 use crate::audio::mixer::AudioMixer;
 use crate::audio::resampler::{LinearResampler, downmix_interleaved_to_mono};
 use crate::audio::vad::{AudioPreprocessor, PttKey, is_vkey_pressed};
@@ -50,6 +51,13 @@ pub struct AudioSharedState {
     pub mic_muted: AtomicBool,
     pub deafened: AtomicBool,
     pub noise_suppression: AtomicBool,
+    pub agc_enabled: AtomicBool,
+    /// Local self-loopback mic test (like Discord "Let's Check").
+    pub mic_test_enabled: AtomicBool,
+    /// Manual mic input gain percentage (`0..=400`, default `150` = 1.5x).
+    pub mic_gain_pct: AtomicU32,
+    /// Master output speaker volume percentage (`0..=200`, default `120` = 1.2x).
+    pub master_volume_pct: AtomicU32,
     /// VAD threshold stored as `0..=1000` (representing `0.0..=1.0`).
     pub vad_threshold_milli: AtomicU32,
     pub ptt_enabled: AtomicBool,
@@ -66,13 +74,35 @@ impl AudioSharedState {
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             noise_suppression: AtomicBool::new(true),
-            vad_threshold_milli: AtomicU32::new(60), // 0.06 default
+            agc_enabled: AtomicBool::new(true),
+            mic_test_enabled: AtomicBool::new(false),
+            mic_gain_pct: AtomicU32::new(150),
+            master_volume_pct: AtomicU32::new(120),
+            vad_threshold_milli: AtomicU32::new(80), // 0.08 default
             ptt_enabled: AtomicBool::new(false),
             ptt_vkey: AtomicI32::new(PttKey::V.vkey()),
             ptt_ui_held: AtomicBool::new(false),
             local_speaking: AtomicBool::new(false),
             local_level_bits: AtomicU32::new(0.0_f32.to_bits()),
         }
+    }
+
+    pub fn mic_gain(&self) -> f32 {
+        (self.mic_gain_pct.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 4.0)
+    }
+
+    pub fn set_mic_gain(&self, gain: f32) {
+        let pct = (gain.clamp(0.0, 4.0) * 100.0).round() as u32;
+        self.mic_gain_pct.store(pct, Ordering::Relaxed);
+    }
+
+    pub fn master_volume(&self) -> f32 {
+        (self.master_volume_pct.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0)
+    }
+
+    pub fn set_master_volume(&self, vol: f32) {
+        let pct = (vol.clamp(0.0, 2.0) * 100.0).round() as u32;
+        self.master_volume_pct.store(pct, Ordering::Relaxed);
     }
 
     pub fn vad_threshold(&self) -> f32 {
@@ -280,7 +310,11 @@ fn open_input_stream(
     let config: StreamConfig = supported.config();
 
     let err_tx = evt_tx.clone();
-    let err_fn = move |err| {
+    let err_fn = move |err: cpal::Error| {
+        if err.kind() == cpal::ErrorKind::Xrun {
+            tracing::debug!(?err, "transient mic buffer xrun");
+            return;
+        }
         tracing::warn!(?err, "cpal input stream error");
         let _ = err_tx.send(AudioEvent::Error(format!("Mic stream error: {err}")));
     };
@@ -394,7 +428,11 @@ fn open_output_stream(
     let config: StreamConfig = supported.config();
 
     let err_tx = evt_tx.clone();
-    let err_fn = move |err| {
+    let err_fn = move |err: cpal::Error| {
+        if err.kind() == cpal::ErrorKind::Xrun {
+            tracing::debug!(?err, "transient speaker buffer xrun");
+            return;
+        }
         tracing::warn!(?err, "cpal output stream error");
         let _ = err_tx.send(AudioEvent::Error(format!("Speaker stream error: {err}")));
     };
@@ -542,6 +580,9 @@ fn run_audio_worker(
     let mut preprocessor = AudioPreprocessor::new();
     let mut encoder = VoiceEncoder::new();
     let mut mixer = AudioMixer::new();
+    let mut mic_test_decoder = VoiceDecoder::new();
+    let mut mic_test_queue: VecDeque<[f32; FRAME_SAMPLES]> = VecDeque::with_capacity(12);
+    let mut mic_test_primed = false;
 
     let mut raw_in = vec![0.0_f32; 4096];
     let mut resampled_48k: Vec<f32> = Vec::with_capacity(4096);
@@ -613,6 +654,10 @@ fn run_audio_worker(
         let mic_muted = shared.mic_muted.load(Ordering::Relaxed);
         let deafened = shared.deafened.load(Ordering::Relaxed);
         let noise_suppression = shared.noise_suppression.load(Ordering::Relaxed);
+        let agc_enabled = shared.agc_enabled.load(Ordering::Relaxed);
+        let mic_test = shared.mic_test_enabled.load(Ordering::Relaxed);
+        let mic_gain = shared.mic_gain();
+        let master_volume = shared.master_volume();
         let vad_threshold = shared.vad_threshold();
         let ptt_active = if shared.ptt_enabled.load(Ordering::Relaxed) {
             let vkey = shared.ptt_vkey.load(Ordering::Relaxed);
@@ -621,6 +666,11 @@ fn run_audio_worker(
             None
         };
 
+        if !mic_test {
+            mic_test_queue.clear();
+            mic_test_primed = false;
+        }
+
         while resampled_48k.len() >= FRAME_SAMPLES {
             let mut frame = [0.0_f32; FRAME_SAMPLES];
             frame.copy_from_slice(&resampled_48k[..FRAME_SAMPLES]);
@@ -628,6 +678,8 @@ fn run_audio_worker(
 
             let (transmit, level) = preprocessor.process_frame(
                 &mut frame,
+                mic_gain,
+                agc_enabled,
                 noise_suppression,
                 vad_threshold,
                 mic_muted || deafened,
@@ -641,17 +693,35 @@ fn run_audio_worker(
             if transmit {
                 let payload = encoder.encode(&frame);
                 if !payload.is_empty() {
-                    let pkt = VoicePacket {
-                        codec: encoder.codec_id(),
-                        seq,
-                        timestamp,
-                        payload,
-                    };
-                    let _ = voice_out_tx.try_send(pkt.encode());
+                    if mic_test {
+                        let mut decoded = [0.0_f32; FRAME_SAMPLES];
+                        mic_test_decoder.decode(encoder.codec_id(), &payload, &mut decoded);
+                        if mic_test_queue.len() >= 12 {
+                            mic_test_queue.pop_front();
+                        }
+                        mic_test_queue.push_back(decoded);
+                    } else {
+                        let pkt = VoicePacket {
+                            codec: encoder.codec_id(),
+                            seq,
+                            timestamp,
+                            payload,
+                        };
+                        let _ = voice_out_tx.try_send(pkt.encode());
+                    }
                 }
                 seq = seq.wrapping_add(1);
                 timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+            } else if mic_test {
+                if mic_test_queue.len() >= 12 {
+                    mic_test_queue.pop_front();
+                }
+                mic_test_queue.push_back([0.0_f32; FRAME_SAMPLES]);
             }
+        }
+
+        if mic_test && mic_test_queue.len() >= 6 {
+            mic_test_primed = true;
         }
 
         if streams._in_stream.is_none() || mic_muted || deafened {
@@ -661,19 +731,42 @@ fn run_audio_worker(
             shared.local_speaking.store(false, Ordering::Relaxed);
         }
 
-        // 4. Mix peer jitter buffers into speaker output ring (target ~40 ms buffer depth)
+        // 4. Mix peer jitter buffers (+ optional local Mic Test) into speaker output ring
         let target_out_samples = ((streams.out_sample_rate as usize * 40) / 1000).max(FRAME_SAMPLES * 2);
-        if streams._out_stream.is_some() && streams.out_ring.len() < target_out_samples {
-            let (mixed, speaking_changes) = mixer.mix_frame(deafened);
-            if !speaking_changes.is_empty() {
-                let _ = evt_tx.send(AudioEvent::PeerSpeaking(speaking_changes));
+        if streams._out_stream.is_some() {
+            for _ in 0..2 {
+                if streams.out_ring.len() >= target_out_samples {
+                    break;
+                }
+                let (mut mixed, speaking_changes) = mixer.mix_frame(deafened, master_volume);
+                if !speaking_changes.is_empty() {
+                    let _ = evt_tx.send(AudioEvent::PeerSpeaking(speaking_changes));
+                }
+                if mic_test && !deafened && mic_test_primed {
+                    if let Some(test_frame) = mic_test_queue.pop_front() {
+                        let gain = master_volume.clamp(0.0, 2.0);
+                        for (dst, &src) in mixed.iter_mut().zip(test_frame.iter()) {
+                            let s = *dst + src * gain;
+                            let abs = s.abs();
+                            *dst = if abs > 0.85 {
+                                let sign = s.signum();
+                                let excess = (abs - 0.85) / 0.15;
+                                sign * (0.85 + 0.15 * excess.tanh())
+                            } else {
+                                s
+                            };
+                        }
+                    } else {
+                        mic_test_primed = false;
+                    }
+                }
+                out_resampled.clear();
+                out_resampler.process(&mixed, &mut out_resampled);
+                streams.out_ring.push_slice(&out_resampled);
             }
-            out_resampled.clear();
-            out_resampler.process(&mixed, &mut out_resampled);
-            streams.out_ring.push_slice(&out_resampled);
-        } else if streams._out_stream.is_none() {
+        } else {
             // Still drain jitter buffers so speaking indicators stay accurate headless.
-            let (_mixed, speaking_changes) = mixer.mix_frame(true);
+            let (_mixed, speaking_changes) = mixer.mix_frame(true, 0.0);
             if !speaking_changes.is_empty() {
                 let _ = evt_tx.send(AudioEvent::PeerSpeaking(speaking_changes));
             }
@@ -709,5 +802,26 @@ mod tests {
         assert_eq!(ring.pop_slice(&mut out2), 13);
         let expected: Vec<f32> = (6..19).map(|i| i as f32).collect();
         assert_eq!(out2, expected);
+    }
+
+    #[test]
+    fn mic_test_encode_decode_loopback_preserves_audio() {
+        let mut pre = AudioPreprocessor::new();
+        let mut enc = VoiceEncoder::new();
+        let mut dec = VoiceDecoder::new();
+
+        let mut frame = [0.0_f32; FRAME_SAMPLES];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = 0.08 * (2.0 * std::f32::consts::PI * 280.0 * i as f32 / 48_000.0).sin();
+        }
+        let (tx, _) = pre.process_frame(&mut frame, 1.5, true, false, 0.05, false, None);
+        assert!(tx);
+
+        let payload = enc.encode(&frame);
+        let mut out = [0.0_f32; FRAME_SAMPLES];
+        dec.decode(enc.codec_id(), &payload, &mut out);
+
+        let rms = (out.iter().map(|&s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(rms > 0.05 && out.iter().all(|&s| s.is_finite() && s.abs() <= 1.0));
     }
 }

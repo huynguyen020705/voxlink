@@ -75,12 +75,45 @@ impl LinearResampler {
 }
 
 /// Downmixes interleaved multi-channel PCM samples into mono `dst`.
+///
+/// When `channels == 2`, many Windows USB audio interfaces / mono headsets expose a mono
+/// mic on only Left or Right while leaving the other channel silent (0.0). Averaging `(L + 0) / 2`
+/// loses 6 dB (50% amplitude), so if one channel holds < 1% of the other's energy, we pick
+/// the active channel directly instead of halving the signal.
 pub fn downmix_interleaved_to_mono(interleaved: &[f32], channels: usize, dst: &mut Vec<f32>) {
     let ch = channels.max(1);
     if ch == 1 {
         dst.extend_from_slice(interleaved);
         return;
     }
+
+    if ch == 2 {
+        let mut sum_l_sq = 0.0_f32;
+        let mut sum_r_sq = 0.0_f32;
+        for frame in interleaved.chunks_exact(2) {
+            sum_l_sq += frame[0] * frame[0];
+            sum_r_sq += frame[1] * frame[1];
+        }
+
+        if sum_l_sq > 1e-8 && sum_r_sq < sum_l_sq * 0.01 {
+            for frame in interleaved.chunks_exact(2) {
+                dst.push(frame[0]);
+            }
+            return;
+        }
+        if sum_r_sq > 1e-8 && sum_l_sq < sum_r_sq * 0.01 {
+            for frame in interleaved.chunks_exact(2) {
+                dst.push(frame[1]);
+            }
+            return;
+        }
+
+        for frame in interleaved.chunks_exact(2) {
+            dst.push(0.5 * (frame[0] + frame[1]));
+        }
+        return;
+    }
+
     let inv = 1.0 / ch as f32;
     for frame in interleaved.chunks_exact(ch) {
         let sum: f32 = frame.iter().copied().sum();
@@ -95,7 +128,6 @@ mod tests {
     #[test]
     fn resampler_44100_to_48000_produces_expected_sample_count() {
         let mut resampler = LinearResampler::new(44_100, 48_000);
-        // 1 second of 440 Hz sine wave at 44.1 kHz
         let input: Vec<f32> = (0..44_100)
             .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin())
             .collect();
@@ -114,5 +146,18 @@ mod tests {
         let mut out = Vec::new();
         resampler.process(&input, &mut out);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn downmix_preserves_mono_signal_on_single_active_stereo_channel() {
+        let interleaved = [0.4_f32, 0.0, -0.3, 0.0, 0.5, 0.0];
+        let mut out = Vec::new();
+        downmix_interleaved_to_mono(&interleaved, 2, &mut out);
+        assert_eq!(out, vec![0.4, -0.3, 0.5]);
+
+        let interleaved_r = [0.0_f32, 0.6, 0.0, -0.2];
+        let mut out_r = Vec::new();
+        downmix_interleaved_to_mono(&interleaved_r, 2, &mut out_r);
+        assert_eq!(out_r, vec![0.6, -0.2]);
     }
 }

@@ -3,6 +3,7 @@
 mod audio;
 mod network;
 mod protocol;
+mod tray;
 mod ui;
 
 use std::sync::Arc;
@@ -50,6 +51,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([840.0, 560.0])
             .with_min_inner_size([660.0, 440.0])
+            .with_icon(Arc::new(egui::IconData {
+                rgba: ui::icon::build_icon_rgba(32),
+                width: 32,
+                height: 32,
+            }))
             .with_title("VoxLink — P2P Gaming Voice"),
         ..Default::default()
     };

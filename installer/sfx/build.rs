@@ -40,8 +40,8 @@ fn main() {
         r#"1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -50,12 +50,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "VoxLink\0"
-      VALUE "FileDescription", "VoxLink 0.1.0 Setup\0"
-      VALUE "FileVersion", "0.1.0.0\0"
+      VALUE "FileDescription", "VoxLink 0.2.0 Setup\0"
+      VALUE "FileVersion", "0.2.0.0\0"
       VALUE "InternalName", "VoxLink-Setup\0"
-      VALUE "OriginalFilename", "VoxLink-Setup-0.1.0.exe\0"
+      VALUE "OriginalFilename", "VoxLink-Setup-0.2.0.exe\0"
       VALUE "ProductName", "VoxLink\0"
-      VALUE "ProductVersion", "0.1.0.0\0"
+      VALUE "ProductVersion", "0.2.0.0\0"
     END
   END
   BLOCK "VarFileInfo"

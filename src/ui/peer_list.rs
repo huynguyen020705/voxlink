@@ -43,7 +43,7 @@ pub fn render(app: &mut VoxLinkApp, ui: &mut egui::Ui) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("✕").clicked() {
+                                    if ui.small_button("X").clicked() {
                                         dismiss_banner = true;
                                     }
                                 },
@@ -287,11 +287,11 @@ fn render_peer_card(ui: &mut egui::Ui, peer: &mut PeerUiState) -> Option<f32> {
                             .size(12.0)
                             .color(Palette::TEXT_MUTED),
                     );
-                    let slider = egui::Slider::new(&mut pct, 0.0..=200.0)
+                    let slider = egui::Slider::new(&mut pct, 0.0..=300.0)
                         .show_value(false)
                         .step_by(5.0);
                     if ui.add_sized([120.0, 18.0], slider).changed() {
-                        peer.volume = (pct / 100.0).clamp(0.0, 2.0);
+                        peer.volume = (pct / 100.0).clamp(0.0, 3.0);
                         updated_volume = Some(peer.volume);
                     }
                     ui.label(RichText::new("Vol").size(12.0).color(Palette::TEXT_MUTED));

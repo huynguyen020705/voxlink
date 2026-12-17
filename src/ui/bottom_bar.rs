@@ -183,6 +183,52 @@ pub fn render_audio_settings_window(app: &mut VoxLinkApp, ctx: &egui::Context) {
 
             ui.separator();
 
+            // Mic input gain, AGC, and Master speaker output volume
+            let mut mic_gain_pct = (app.audio_shared.mic_gain() * 100.0).round();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mic Input Gain:").strong());
+                if ui
+                    .add(
+                        egui::Slider::new(&mut mic_gain_pct, 0.0..=400.0)
+                            .step_by(5.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    app.audio_shared.set_mic_gain(mic_gain_pct / 100.0);
+                }
+            });
+
+            let mut agc_enabled = app.audio_shared.agc_enabled.load(Ordering::Relaxed);
+            if ui
+                .checkbox(
+                    &mut agc_enabled,
+                    "Auto Gain Control (AGC — boost quiet mics automatically)",
+                )
+                .changed()
+            {
+                app.audio_shared
+                    .agc_enabled
+                    .store(agc_enabled, Ordering::Relaxed);
+            }
+
+            let mut master_pct = (app.audio_shared.master_volume() * 100.0).round();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Master Output:").strong());
+                if ui
+                    .add(
+                        egui::Slider::new(&mut master_pct, 0.0..=200.0)
+                            .step_by(5.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    app.audio_shared.set_master_volume(master_pct / 100.0);
+                }
+            });
+
+            ui.separator();
+
             // VAD Threshold slider + live mic level meter
             let mut vad_thresh = app.audio_shared.vad_threshold();
             let ptt = app.audio_shared.ptt_enabled.load(Ordering::Relaxed);
@@ -199,6 +245,53 @@ pub fn render_audio_settings_window(app: &mut VoxLinkApp, ctx: &egui::Context) {
                     .text("Gate");
                 if ui.add_enabled(!ptt, slider).changed() {
                     app.audio_shared.set_vad_threshold(vad_thresh);
+                }
+            });
+
+            // Discord-style Mic Test (self-loopback)
+            let mut mic_test = app.audio_shared.mic_test_enabled.load(Ordering::Relaxed);
+            let deafened = app.audio_shared.deafened.load(Ordering::Relaxed);
+            ui.horizontal(|ui| {
+                let test_btn = egui::Button::new(
+                    RichText::new(if mic_test {
+                        "Stop Testing"
+                    } else {
+                        "Let's Check (Mic Test)"
+                    })
+                    .color(Color32::WHITE)
+                    .strong(),
+                )
+                .fill(if mic_test {
+                    Palette::RED
+                } else {
+                    Palette::ACCENT
+                });
+                if ui.add(test_btn).clicked() {
+                    mic_test = !mic_test;
+                    app.audio_shared
+                        .mic_test_enabled
+                        .store(mic_test, Ordering::Relaxed);
+                }
+                if mic_test {
+                    if deafened {
+                        ui.label(
+                            RichText::new("Audio is Deafened — un-deafen to hear yourself.")
+                                .size(11.5)
+                                .color(Palette::AMBER),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Loopback active (local only — friends cannot hear).")
+                                .size(11.5)
+                                .color(Palette::GREEN),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Hear how your mic sounds after AGC + RNNoise + Codec.")
+                            .size(11.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
                 }
             });
 
@@ -244,6 +337,11 @@ pub fn render_audio_settings_window(app: &mut VoxLinkApp, ctx: &egui::Context) {
                     });
             });
 
+            ui.checkbox(
+                &mut app.hide_to_tray_on_close,
+                "Minimize to System Tray when clicking X",
+            );
+
             ui.separator();
             ui.label(
                 RichText::new(format!("Codec: {}  •  48 kHz mono, 20 ms frames", active_codec_label()))
@@ -251,6 +349,11 @@ pub fn render_audio_settings_window(app: &mut VoxLinkApp, ctx: &egui::Context) {
                     .color(Palette::TEXT_MUTED),
             );
         });
+    if !open {
+        app.audio_shared
+            .mic_test_enabled
+            .store(false, Ordering::Relaxed);
+    }
     app.show_audio_settings = open;
 }
 

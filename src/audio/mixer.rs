@@ -1,4 +1,4 @@
-//! Multi-peer audio mixer with per-peer volume control (0%..=200%) and soft clipping.
+//! Multi-peer audio mixer with per-peer volume control (0%..=300%), master volume, and soft clipping.
 
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ impl PeerMixState {
             jitter: JitterBuffer::new(),
             decoder: VoiceDecoder::new(),
             last_codec: CodecId::ImaAdpcm,
-            volume: volume.clamp(0.0, 2.0),
+            volume: volume.clamp(0.0, 3.0),
             speaking: false,
             hangover: 0,
         }
@@ -57,7 +57,7 @@ impl AudioMixer {
     }
 
     pub fn set_peer_volume(&mut self, peer_id: PeerId, volume: f32) {
-        let clamped = volume.clamp(0.0, 2.0);
+        let clamped = volume.clamp(0.0, 3.0);
         self.volumes.insert(peer_id, clamped);
         if let Some(state) = self.peers.get_mut(&peer_id) {
             state.volume = clamped;
@@ -70,9 +70,14 @@ impl AudioMixer {
     }
 
     /// Produces one 20 ms mixed output frame and reports peers whose speaking state changed.
-    pub fn mix_frame(&mut self, deafened: bool) -> ([f32; FRAME_SAMPLES], Vec<(PeerId, bool)>) {
+    pub fn mix_frame(
+        &mut self,
+        deafened: bool,
+        master_volume: f32,
+    ) -> ([f32; FRAME_SAMPLES], Vec<(PeerId, bool)>) {
         let mut mix = [0.0_f32; FRAME_SAMPLES];
         let mut speaking_changes = Vec::new();
+        let master = master_volume.clamp(0.0, 2.0);
 
         for (&peer_id, state) in &mut self.peers {
             let active_audio = if let Some(pkt) = state.jitter.pop() {
@@ -113,11 +118,12 @@ impl AudioMixer {
             }
         }
 
-        if deafened {
+        if deafened || master <= 0.0 {
             mix.fill(0.0);
         } else {
-            // Smooth soft-clipper above 0.85 to prevent harsh digital clipping when multiple friends shout.
+            // Apply master gain then smooth soft-clipper above 0.85 to prevent harsh clipping.
             for sample in &mut mix {
+                *sample *= master;
                 let abs = sample.abs();
                 if abs > 0.85 {
                     let sign = sample.signum();
@@ -151,7 +157,7 @@ mod tests {
         let p1 = peer_id(1);
         let p2 = peer_id(2);
         let mut mixer = AudioMixer::new();
-        mixer.set_peer_volume(p1, 2.0);
+        mixer.set_peer_volume(p1, 3.0);
         mixer.set_peer_volume(p2, 1.5);
 
         for seq in 0..2 {
@@ -175,12 +181,12 @@ mod tests {
             );
         }
 
-        let (mixed, changes) = mixer.mix_frame(false);
+        let (mixed, changes) = mixer.mix_frame(false, 1.2);
         assert!(mixed.iter().all(|&s| s <= 1.0 && s >= -1.0));
         assert!(mixed.iter().any(|&s| s > 0.85));
         assert_eq!(changes.len(), 2);
 
-        let (deaf_mixed, _) = mixer.mix_frame(true);
+        let (deaf_mixed, _) = mixer.mix_frame(true, 1.2);
         assert!(deaf_mixed.iter().all(|&s| s == 0.0));
     }
 }

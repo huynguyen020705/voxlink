@@ -1,6 +1,7 @@
 //! Minimal gaming dark-mode egui user interface for VoxLink.
 
 pub mod bottom_bar;
+pub mod icon;
 pub mod peer_list;
 pub mod top_bar;
 
@@ -14,6 +15,7 @@ use crate::audio::vad::PttKey;
 use crate::audio::{AudioCommand, AudioEvent, AudioSharedState};
 use crate::network::{NetCommand, NetEvent};
 use crate::protocol::{ConnectionKind, PeerId};
+use crate::tray::{TrayAction, TrayController};
 
 pub struct Palette;
 
@@ -59,9 +61,15 @@ pub struct VoxLinkApp {
     pub current_output_device: Option<String>,
 
     pub show_audio_settings: bool,
+    pub hide_to_tray_on_close: bool,
     pub selected_ptt_key: PttKey,
     pub status_banner: Option<(String, bool, Instant)>, // (message, is_error, created_at)
     pub copied_until: Option<Instant>,
+
+    allow_close: bool,
+    hidden_to_tray: bool,
+    tray_rx: crossbeam_channel::Receiver<TrayAction>,
+    _tray: Option<TrayController>,
 
     pub net_tx: crossbeam_channel::Sender<NetCommand>,
     pub net_rx: crossbeam_channel::Receiver<NetEvent>,
@@ -87,6 +95,15 @@ impl VoxLinkApp {
             .unwrap_or_else(|| "Player".to_string());
 
         let selected_ptt_key = PttKey::from_vkey(audio_shared.ptt_vkey.load(Ordering::Relaxed));
+        let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+        let tray = match TrayController::new(cc.egui_ctx.clone(), tray_tx) {
+            Ok(ctrl) => Some(ctrl),
+            Err(err) => {
+                tracing::warn!(?err, "failed to initialize system tray icon");
+                None
+            }
+        };
+        let hide_to_tray_on_close = tray.is_some();
 
         Self {
             nickname: default_nick,
@@ -98,9 +115,14 @@ impl VoxLinkApp {
             current_input_device: None,
             current_output_device: None,
             show_audio_settings: false,
+            hide_to_tray_on_close,
             selected_ptt_key,
             status_banner: None,
             copied_until: None,
+            allow_close: false,
+            hidden_to_tray: false,
+            tray_rx,
+            _tray: tray,
             net_tx,
             net_rx,
             audio_cmd_tx,
@@ -239,10 +261,48 @@ impl VoxLinkApp {
 }
 
 impl eframe::App for VoxLinkApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
-        // Support holding Space/UI-focused PTT key even while window is focused
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                TrayAction::Show => {
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::ToggleMute => {
+                    let prev = self.audio_shared.mic_muted.load(Ordering::Relaxed);
+                    self.audio_shared.mic_muted.store(!prev, Ordering::Relaxed);
+                }
+                TrayAction::ToggleDeafen => {
+                    let prev = self.audio_shared.deafened.load(Ordering::Relaxed);
+                    self.audio_shared.deafened.store(!prev, Ordering::Relaxed);
+                }
+                TrayAction::Quit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.hide_to_tray_on_close
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+        }
+
+        if self.hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Support holding UI-focused PTT key even while window is focused
         let ptt_enabled = self.audio_shared.ptt_enabled.load(Ordering::Relaxed);
         if ptt_enabled {
             let ui_held = match self.selected_ptt_key {

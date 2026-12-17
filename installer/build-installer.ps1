@@ -11,7 +11,7 @@ $iconPath = Join-Path $installerDir "voxlink.ico"
 $sfxDir = Join-Path $installerDir "sfx"
 $payloadDir = Join-Path $sfxDir "payload"
 $outputDir = Join-Path $installerDir "output"
-$targetSetup = Join-Path $outputDir "VoxLink-Setup-0.1.0.exe"
+$targetSetup = Join-Path $outputDir "VoxLink-Setup-0.2.0.exe"
 
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if (Test-Path $cargoBin) {
