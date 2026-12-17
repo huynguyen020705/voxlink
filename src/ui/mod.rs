@@ -1,37 +1,26 @@
-//! Minimal gaming dark-mode egui user interface for VoxLink.
+//! Minimal shadcn/ui-styled egui user interface for VoxLink.
 
 pub mod bottom_bar;
+pub mod components;
 pub mod icon;
 pub mod peer_list;
+pub mod settings_dialog;
+pub mod theme;
 pub mod top_bar;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use eframe::egui;
 
 use crate::audio::vad::PttKey;
 use crate::audio::{AudioCommand, AudioEvent, AudioSharedState};
 use crate::network::{NetCommand, NetEvent};
 use crate::protocol::{ConnectionKind, PeerId};
 use crate::tray::{TrayAction, TrayController};
-
-pub struct Palette;
-
-impl Palette {
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(17, 19, 24); // #111318
-    pub const BG_PANEL: Color32 = Color32::from_rgb(26, 29, 36); // #1A1D24
-    pub const BG_CARD: Color32 = Color32::from_rgb(33, 37, 46);
-    pub const BG_WIDGET: Color32 = Color32::from_rgb(42, 47, 58);
-    pub const BORDER: Color32 = Color32::from_rgb(54, 60, 74);
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 238, 245);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 156, 174);
-    pub const ACCENT: Color32 = Color32::from_rgb(88, 101, 242); // #5865F2
-    pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E
-    pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
-    pub const RED: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444
-}
+use crate::ui::settings_dialog::SettingsTab;
+use crate::ui::theme::{ShadcnTheme, ThemeMode};
 
 #[derive(Debug, Clone)]
 pub struct PeerUiState {
@@ -40,7 +29,7 @@ pub struct PeerUiState {
     pub conn_kind: ConnectionKind,
     pub rtt_ms: Option<u32>,
     pub speaking: bool,
-    pub volume: f32, // 0.0..=2.0
+    pub volume: f32, // 0.0..=3.0
 }
 
 pub struct RoomUiState {
@@ -61,10 +50,14 @@ pub struct VoxLinkApp {
     pub current_output_device: Option<String>,
 
     pub show_audio_settings: bool,
+    pub settings_tab: SettingsTab,
     pub hide_to_tray_on_close: bool,
     pub selected_ptt_key: PttKey,
     pub status_banner: Option<(String, bool, Instant)>, // (message, is_error, created_at)
     pub copied_until: Option<Instant>,
+
+    pub theme_mode: ThemeMode,
+    pub theme: ShadcnTheme,
 
     allow_close: bool,
     hidden_to_tray: bool,
@@ -87,7 +80,9 @@ impl VoxLinkApp {
         audio_evt_rx: crossbeam_channel::Receiver<AudioEvent>,
         audio_shared: Arc<AudioSharedState>,
     ) -> Self {
-        apply_gaming_dark_theme(&cc.egui_ctx);
+        theme::install_system_fonts(&cc.egui_ctx);
+        let theme_mode = ThemeMode::Dark;
+        let shadcn_theme = theme::apply_shadcn_theme(&cc.egui_ctx, theme_mode);
 
         let default_nick = std::env::var("USERNAME")
             .ok()
@@ -115,10 +110,13 @@ impl VoxLinkApp {
             current_input_device: None,
             current_output_device: None,
             show_audio_settings: false,
+            settings_tab: SettingsTab::Audio,
             hide_to_tray_on_close,
             selected_ptt_key,
             status_banner: None,
             copied_until: None,
+            theme_mode,
+            theme: shadcn_theme,
             allow_close: false,
             hidden_to_tray: false,
             tray_rx,
@@ -128,6 +126,13 @@ impl VoxLinkApp {
             audio_cmd_tx,
             audio_evt_rx,
             audio_shared,
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            self.theme = theme::apply_shadcn_theme(ctx, mode);
         }
     }
 
@@ -146,7 +151,7 @@ impl VoxLinkApp {
                     });
                     self.peers.clear();
                     self.set_banner(
-                        format!("Room {short_code} created — copy the Room Ticket to invite friends!"),
+                        format!("Room {short_code} created — copy the Room Ticket to invite friends."),
                         false,
                     );
                 }
@@ -173,7 +178,7 @@ impl VoxLinkApp {
                     }
                     self.room = None;
                     self.peers.clear();
-                    self.set_banner("Disconnected from room".to_string(), false);
+                    self.set_banner("Disconnected from room.".to_string(), false);
                 }
                 NetEvent::PeerConnected {
                     id,
@@ -321,7 +326,7 @@ impl eframe::App for VoxLinkApp {
         peer_list::render(self, ui);
 
         if self.show_audio_settings {
-            bottom_bar::render_audio_settings_window(self, ui.ctx());
+            settings_dialog::render(self, ui.ctx());
         }
 
         // ~30 FPS refresh for live mic level meter and speaking rings with negligible CPU load.
@@ -332,41 +337,4 @@ impl eframe::App for VoxLinkApp {
         let _ = self.net_tx.send(NetCommand::Shutdown);
         let _ = self.audio_cmd_tx.send(AudioCommand::Shutdown);
     }
-}
-
-fn apply_gaming_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Palette::BG_CANVAS;
-    visuals.window_fill = Palette::BG_PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(12, 14, 18);
-    visuals.faint_bg_color = Palette::BG_CARD;
-
-    visuals.widgets.noninteractive.bg_fill = Palette::BG_PANEL;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-
-    visuals.widgets.inactive.bg_fill = Palette::BG_WIDGET;
-    visuals.widgets.inactive.weak_bg_fill = Palette::BG_WIDGET;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 60, 74);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 60, 74);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::ACCENT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-
-    visuals.widgets.active.bg_fill = Palette::ACCENT;
-    visuals.widgets.active.weak_bg_fill = Palette::ACCENT;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
-
-    visuals.selection.bg_fill = Palette::ACCENT.linear_multiply(0.5);
-    visuals.selection.stroke = Stroke::new(1.0, Palette::ACCENT);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0, Palette::BORDER);
-
-    ctx.set_visuals(visuals);
 }
